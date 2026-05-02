@@ -1,0 +1,62 @@
+# exporter
+
+Standalone multi-chain exporter for the `mvcache-validate` bincode v1 input format.
+
+It writes:
+
+```text
+states/{N}.bin          bincode v1 CacheSnapshotRaw
+txs/{N}.bin             bincode v1 BlockBin
+headers/{N}.bin         bincode v1 BlockHeaderBin
+raw_txs/{N}.bin         bincode v1 RawTxsBin
+authorizations/{N}.bin  bincode v1 BlockAuthorizationsBin, only when present
+blocks_json/{N}.json    raw eth_getBlockByNumber result
+block_hashes.bin        [count: u64_le] [(block_num: u64_le, hash: [u8;32])...]
+manifest.json
+errors.log
+```
+
+## Usage
+
+```bash
+cargo build --release
+
+./target/release/exporter \
+  --chain base \
+  --start 38004930 \
+  --count 1 \
+  --output-dir /tmp/exporter-smoke-base \
+  --threads 1
+```
+
+`--chain` is one of `ethereum`, `base`, or `bsc`. Provide exactly one of `--count` or `--end`.
+
+Default RPC selection:
+
+- Ethereum: `ALCHEMY_URL`, or `https://eth-mainnet.g.alchemy.com/v2/$ALCHEMY_API_KEY`
+- Base: `ALCHEMY_BASE_MAINNET_RPC_URL`
+- BSC primary trace/block endpoint: `https://bsc.drpc.org`
+- BSC raw transaction endpoint: `https://bsc-pokt.nodies.app`
+
+`--rpc-url` overrides the primary endpoint. `--raw-tx-rpc-url` overrides the endpoint used only
+for `eth_getRawTransactionByHash`. This is useful on BSC, where the default primary endpoint
+supports `debug_traceBlockByNumber` but blocks raw transaction fetches, while the default raw-tx
+endpoint serves historical raw transaction bytes.
+
+## Notes
+
+- On-disk encoding uses `bincode = "1.3"` only.
+- The prestate is produced by `debug_traceBlockByNumber` with `prestateTracer`, then merged with first-prestate-wins semantics across transactions.
+- Base deposit transactions (`type = 0x7e`) are represented as `None` in `raw_txs/{N}.bin` because `eth_getRawTransactionByHash` returns `null`.
+- BSC Parlia can apply validator-related state changes at block boundaries that are not represented as normal block transactions. The exporter logs trace/tx count mismatches for BSC and does not synthesize phantom transactions.
+- Alchemy 200-OK JSON-RPC errors mentioning `compute units per second` or `throughput` are treated as retryable rate limits.
+
+## Verification
+
+```bash
+cargo test --lib
+cargo test --test schema_roundtrip
+cargo test --test integration -- --ignored
+```
+
+The schema roundtrip test intentionally reads `/home/ubuntu/sipeng/bench_data/states/38004930.bin`; it should not be skipped when that fixture is missing.
