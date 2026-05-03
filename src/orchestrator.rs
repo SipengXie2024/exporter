@@ -13,7 +13,7 @@ use crate::rpc::{RpcClient, RpcError};
 use crate::schema::{
     BlockAuthorizationsBin, BlockBin, BlockHeaderBin, CacheSnapshotRaw, RawTxsBin,
 };
-use crate::tracer::{frames_to_snapshot, TraceError};
+use crate::tracer::{frames_to_codes_only, frames_to_snapshot, TraceError};
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -25,6 +25,11 @@ pub struct OrchestratorConfig {
     pub max_retries: u32,
     pub backoff_base_ms: u64,
     pub consecutive_failure_abort: u32,
+    /// When true: skip eth_getBlockByNumber + eth_getRawTransactionByHash entirely;
+    /// only call debug_traceBlockByNumber and write a minimal `states/{N}.bin`
+    /// containing the block's bytecode set with empty accounts/storage. Used to
+    /// extend an existing corpus's bytecode coverage at minimum CU.
+    pub codes_only: bool,
 }
 
 #[derive(Debug)]
@@ -140,6 +145,7 @@ pub async fn run_orchestrator(
     let mut consecutive_failures = 0u32;
     let total = (cfg.end_block - cfg.start_block + 1) as usize;
 
+    let codes_only = cfg.codes_only;
     let stream = futures::stream::iter(cfg.start_block..=cfg.end_block)
         .map(|block| {
             let client = client.clone();
@@ -147,8 +153,18 @@ pub async fn run_orchestrator(
             let backfill = backfill.clone();
             let cfg = cfg.clone();
             async move {
-                let result =
-                    process_block_with_retry(&client, &output_dir, block, &cfg, backfill).await;
+                let result = if codes_only {
+                    process_block_codes_only_with_retry(
+                        &client,
+                        &output_dir,
+                        block,
+                        &cfg,
+                        backfill,
+                    )
+                    .await
+                } else {
+                    process_block_with_retry(&client, &output_dir, block, &cfg, backfill).await
+                };
                 (block, result)
             }
         })
@@ -162,7 +178,7 @@ pub async fn run_orchestrator(
                 completed += 1;
                 if completed % 100 == 0 || completed == total {
                     manifest.last_completed =
-                        highest_contiguous_done(output_dir, cfg.start_block, cfg.end_block);
+                        highest_contiguous_done_with(output_dir, cfg.start_block, cfg.end_block, cfg.codes_only);
                     manifest.save_atomic(&manifest_path)?;
                     info!(
                         block,
@@ -190,7 +206,7 @@ pub async fn run_orchestrator(
         }
     }
 
-    manifest.last_completed = highest_contiguous_done(output_dir, cfg.start_block, cfg.end_block);
+    manifest.last_completed = highest_contiguous_done_with(output_dir, cfg.start_block, cfg.end_block, cfg.codes_only);
     manifest.save_atomic(&manifest_path)?;
     info!(completed, permanent_failures, "orchestrator done");
 
@@ -233,6 +249,50 @@ async fn process_block_with_retry(
         }
     }
     unreachable!("retry loop always returns")
+}
+
+async fn process_block_codes_only_with_retry(
+    client: &RpcClient,
+    output_dir: &Path,
+    block: u64,
+    cfg: &OrchestratorConfig,
+    backfill: Option<Arc<BytecodeBackfill>>,
+) -> Result<ProcessStatus, ExtractError> {
+    let mut last_err: Option<ExtractError> = None;
+    for attempt in 0..=cfg.max_retries {
+        match process_block_codes_only(client, output_dir, block, backfill.as_deref()).await {
+            Ok(status) => return Ok(status),
+            Err(ExtractError::Rpc(RpcError::RateLimited)) => {
+                if attempt == cfg.max_retries {
+                    return Err(last_err.unwrap_or(ExtractError::Rpc(RpcError::RateLimited)));
+                }
+                sleep_backoff(cfg.backoff_base_ms, attempt).await;
+            }
+            Err(err) => {
+                if attempt == cfg.max_retries {
+                    return Err(err);
+                }
+                last_err = Some(err);
+                sleep_backoff(cfg.backoff_base_ms, attempt).await;
+            }
+        }
+    }
+    unreachable!("retry loop always returns")
+}
+
+async fn process_block_codes_only(
+    client: &RpcClient,
+    output_dir: &Path,
+    block: u64,
+    backfill: Option<&BytecodeBackfill>,
+) -> Result<ProcessStatus, ExtractError> {
+    if block_bin_path(output_dir, Kind::States, block).exists() {
+        return Ok(ProcessStatus::Skipped);
+    }
+    let traces = client.debug_trace_block(block).await?;
+    let snapshot = frames_to_codes_only(block, traces, backfill)?;
+    write_cache_snapshot(output_dir, &snapshot)?;
+    Ok(ProcessStatus::Wrote)
 }
 
 async fn sleep_backoff(base_ms: u64, attempt: u32) {
@@ -369,10 +429,20 @@ fn block_contains_type4_tx(output_dir: &Path, block: u64) -> Option<bool> {
     Some(block_bin.txs.iter().any(|tx| tx.tx_type == 4))
 }
 
-fn highest_contiguous_done(output_dir: &Path, start: u64, end: u64) -> Option<u64> {
+fn highest_contiguous_done_with(
+    output_dir: &Path,
+    start: u64,
+    end: u64,
+    codes_only: bool,
+) -> Option<u64> {
     let mut last = None;
     for block in start..=end {
-        if block_files_exist(output_dir, block) {
+        let done = if codes_only {
+            block_bin_path(output_dir, Kind::States, block).exists()
+        } else {
+            block_files_exist(output_dir, block)
+        };
+        if done {
             last = Some(block);
         } else {
             break;

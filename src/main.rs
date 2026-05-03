@@ -52,6 +52,14 @@ struct Cli {
     #[arg(long)]
     bytecode_backfill: Option<PathBuf>,
 
+    /// Bytecode-only mode: skip eth_getBlockByNumber, raw_tx fetch, blocks_json,
+    /// authorizations and block_hashes. Only call debug_traceBlockByNumber and
+    /// write a minimal `states/{N}.bin` containing the block's bytecode set with
+    /// empty accounts/storage. Useful for cheaply extending an existing corpus's
+    /// bytecode coverage when the per-block prestate is not needed.
+    #[arg(long, default_value_t = false)]
+    codes_only: bool,
+
     #[arg(long, default_value = "info")]
     log_level: String,
 }
@@ -85,6 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .transpose()?
         .map(Arc::new);
 
+    let codes_only = cli.codes_only;
     let cfg = OrchestratorConfig {
         start_block: cli.start,
         end_block: end,
@@ -92,6 +101,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_retries: cli.max_retries,
         backoff_base_ms: cli.backoff_base_ms,
         consecutive_failure_abort: cli.consecutive_failure_abort,
+        codes_only,
     };
 
     let report = run_orchestrator(client.clone(), &cli.output_dir, cfg, backfill).await?;
@@ -103,7 +113,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    let block_hash_count = write_block_hashes_bin(&client, &cli.output_dir, cli.start, end).await?;
+    let block_hash_count = if codes_only {
+        0
+    } else {
+        write_block_hashes_bin(&client, &cli.output_dir, cli.start, end).await?
+    };
     println!(
         "completed={} permanent_failures={} block_hashes={}",
         report.completed, report.permanent_failures, block_hash_count

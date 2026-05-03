@@ -51,6 +51,29 @@ endpoint serves historical raw transaction bytes.
 - BSC Parlia can apply validator-related state changes at block boundaries that are not represented as normal block transactions. The exporter logs trace/tx count mismatches for BSC and does not synthesize phantom transactions.
 - Alchemy 200-OK JSON-RPC errors mentioning `compute units per second` or `throughput` are treated as retryable rate limits.
 
+## Codes-only mode (`--codes-only`)
+
+Skips `eth_getBlockByNumber`, raw_tx fetch, blocks_json, authorizations and block_hashes.
+Only calls `debug_traceBlockByNumber` and writes a minimal `states/{N}.bin` whose
+`accounts` map is empty and `codes` map is populated. CU cost on the upstream provider
+is unchanged (the trace call is the same), but on-disk size drops and the per-block
+RPC overhead drops by one call.
+
+Useful when extending an existing corpus's bytecode coverage at minimum disk and
+fewer auxiliary RPC calls. Trade-off: the prestate accounts and storage produced by
+the trace are **discarded**, so re-acquiring them later requires re-paying the same
+CU.
+
+## TODO
+
+- Backfill full `states/`, `txs/`, `headers/`, `raw_txs/`, `blocks_json/`,
+  `authorizations/`, `block_hashes.bin` for the codes-only ranges currently in
+  `/home/ubuntu/sipeng/bench_data_eth_codes_v1/` (ETH `23001000..=23009999`) and
+  `/home/ubuntu/sipeng/bench_data_bsc_codes_v1/` (BSC `~96060062..=~96069061`).
+  Re-run the exporter on the same ranges WITHOUT `--codes-only`. CU cost is the
+  same as the original codes-only run because the prestate trace is the dominant
+  expense; the only added cost is one cheap `eth_getBlockByNumber` per block.
+
 ## Verification
 
 ```bash

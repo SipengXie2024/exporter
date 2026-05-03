@@ -45,6 +45,51 @@ pub enum TraceError {
     InvalidEip7702Length(usize),
 }
 
+pub fn frames_to_codes_only(
+    block_number: u64,
+    frames: Vec<TraceFrame>,
+    backfill: Option<&BytecodeBackfill>,
+) -> Result<CacheSnapshotRaw, TraceError> {
+    let mut codes: HashMap<B256, BytecodeV86> = HashMap::default();
+    let mut seen_first_prestate: std::collections::HashSet<Address> =
+        std::collections::HashSet::new();
+
+    for frame in frames {
+        if let Some(err) = frame.error {
+            return Err(TraceError::Frame(err.message));
+        }
+        for (addr_str, acct) in frame.result {
+            let addr = Address::from(hex_to_fixed_array::<20>(&addr_str)?);
+            if !seen_first_prestate.insert(addr) {
+                continue;
+            }
+            let raw_code = acct
+                .code
+                .as_deref()
+                .map(hex_to_bytes)
+                .transpose()?
+                .unwrap_or_default();
+            if raw_code.is_empty() {
+                continue;
+            }
+            let code_hash = keccak256(&raw_code);
+            let bytecode = bytecode_v86_from_raw(&raw_code)?;
+            insert_code(&mut codes, code_hash, bytecode)?;
+        }
+    }
+
+    let mut snapshot = CacheSnapshotRaw {
+        block_number,
+        has_state_clear: true,
+        accounts: HashMap::default(),
+        codes,
+    };
+    if let Some(backfill) = backfill {
+        apply_backfill_to_snapshot(&mut snapshot, backfill)?;
+    }
+    Ok(snapshot)
+}
+
 pub fn frames_to_snapshot(
     block_number: u64,
     frames: Vec<TraceFrame>,
