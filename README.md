@@ -2,6 +2,12 @@
 
 Standalone multi-chain exporter for the `mvcache-validate` bincode v1 input format.
 
+Supported chains:
+- Ethereum
+- Base
+- Arbitrum
+- BSC
+
 It writes:
 
 ```text
@@ -29,7 +35,7 @@ cargo build --release
   --threads 1
 ```
 
-`--chain` is one of `ethereum`, `base`, or `bsc`. Provide exactly one of `--count` or `--end`.
+`--chain` is one of `ethereum`, `base`, `arbitrum`, or `bsc`. Provide exactly one of `--count` or `--end`.
 
 Default RPC selection:
 
@@ -42,6 +48,13 @@ Default RPC selection:
 for `eth_getRawTransactionByHash`. This is useful on BSC, where the default primary endpoint
 supports `debug_traceBlockByNumber` but blocks raw transaction fetches, while the default raw-tx
 endpoint serves historical raw transaction bytes.
+
+## Common modes
+
+- Full export: writes `states/`, `txs/`, `headers/`, `blocks_json/`, and optionally `raw_txs/`.
+- `--codes-only`: restores only bytecode coverage into minimal `states/{N}.bin`.
+- `--txs-only`: restores only `txs/{N}.bin` when `states/{N}.bin` already exist.
+- `--skip-raw-txs`: keeps full prestate export but skips `raw_txs/` output.
 
 ## Notes
 
