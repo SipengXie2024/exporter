@@ -138,7 +138,7 @@ mod tests {
 
     #[test]
     fn schema_roundtrip_base_38004930() {
-        let bytes = std::fs::read("/home/ubuntu/sipeng/bench_data/states/38004930.bin").unwrap();
+        let bytes = std::fs::read("/home/ubuntu/sipeng/bench_data_base/states/38004930.bin").unwrap();
         let snap1: CacheSnapshotRaw = bincode::deserialize(&bytes).unwrap();
         let reencoded = bincode::serialize(&snap1).unwrap();
         let snap2: CacheSnapshotRaw = bincode::deserialize(&reencoded).unwrap();

@@ -30,6 +30,12 @@ pub struct OrchestratorConfig {
     /// containing the block's bytecode set with empty accounts/storage. Used to
     /// extend an existing corpus's bytecode coverage at minimum CU.
     pub codes_only: bool,
+    /// Transaction-only mode: only write `txs/{N}.bin` from eth_getBlockByNumber.
+    /// Does not trace blocks or write states/headers/raw_txs/block_json/authorizations.
+    pub txs_only: bool,
+    /// In full prestate mode, skip raw transaction fetch/output. The state cache,
+    /// tx summary, header, authorizations and block JSON are still written.
+    pub skip_raw_txs: bool,
 }
 
 #[derive(Debug)]
@@ -105,7 +111,7 @@ pub async fn run_orchestrator(
     cfg: OrchestratorConfig,
     backfill: Option<Arc<BytecodeBackfill>>,
 ) -> Result<OrchestratorReport, OrchestratorError> {
-    create_output_dirs(output_dir)?;
+    create_output_dirs(output_dir, cfg.codes_only, cfg.txs_only)?;
 
     let manifest_path = output_dir.join("manifest.json");
     let mut manifest = if manifest_path.exists() {
@@ -146,6 +152,7 @@ pub async fn run_orchestrator(
     let total = (cfg.end_block - cfg.start_block + 1) as usize;
 
     let codes_only = cfg.codes_only;
+    let txs_only = cfg.txs_only;
     let stream = futures::stream::iter(cfg.start_block..=cfg.end_block)
         .map(|block| {
             let client = client.clone();
@@ -154,14 +161,10 @@ pub async fn run_orchestrator(
             let cfg = cfg.clone();
             async move {
                 let result = if codes_only {
-                    process_block_codes_only_with_retry(
-                        &client,
-                        &output_dir,
-                        block,
-                        &cfg,
-                        backfill,
-                    )
-                    .await
+                    process_block_codes_only_with_retry(&client, &output_dir, block, &cfg, backfill)
+                        .await
+                } else if txs_only {
+                    process_block_txs_only_with_retry(&client, &output_dir, block, &cfg).await
                 } else {
                     process_block_with_retry(&client, &output_dir, block, &cfg, backfill).await
                 };
@@ -177,8 +180,14 @@ pub async fn run_orchestrator(
                 consecutive_failures = 0;
                 completed += 1;
                 if completed % 100 == 0 || completed == total {
-                    manifest.last_completed =
-                        highest_contiguous_done_with(output_dir, cfg.start_block, cfg.end_block, cfg.codes_only);
+                    manifest.last_completed = highest_contiguous_done_with(
+                        output_dir,
+                        cfg.start_block,
+                        cfg.end_block,
+                        cfg.codes_only,
+                        cfg.txs_only,
+                        cfg.skip_raw_txs,
+                    );
                     manifest.save_atomic(&manifest_path)?;
                     info!(
                         block,
@@ -206,7 +215,14 @@ pub async fn run_orchestrator(
         }
     }
 
-    manifest.last_completed = highest_contiguous_done_with(output_dir, cfg.start_block, cfg.end_block, cfg.codes_only);
+    manifest.last_completed = highest_contiguous_done_with(
+        output_dir,
+        cfg.start_block,
+        cfg.end_block,
+        cfg.codes_only,
+        cfg.txs_only,
+        cfg.skip_raw_txs,
+    );
     manifest.save_atomic(&manifest_path)?;
     info!(completed, permanent_failures, "orchestrator done");
 
@@ -231,7 +247,7 @@ async fn process_block_with_retry(
 ) -> Result<ProcessStatus, ExtractError> {
     let mut last_err: Option<ExtractError> = None;
     for attempt in 0..=cfg.max_retries {
-        match process_block(client, output_dir, block, backfill.as_deref()).await {
+        match process_block(client, output_dir, block, cfg, backfill.as_deref()).await {
             Ok(status) => return Ok(status),
             Err(ExtractError::Rpc(RpcError::RateLimited)) => {
                 if attempt == cfg.max_retries {
@@ -295,6 +311,53 @@ async fn process_block_codes_only(
     Ok(ProcessStatus::Wrote)
 }
 
+async fn process_block_txs_only_with_retry(
+    client: &RpcClient,
+    output_dir: &Path,
+    block: u64,
+    cfg: &OrchestratorConfig,
+) -> Result<ProcessStatus, ExtractError> {
+    let mut last_err: Option<ExtractError> = None;
+    for attempt in 0..=cfg.max_retries {
+        match process_block_txs_only(client, output_dir, block).await {
+            Ok(status) => return Ok(status),
+            Err(ExtractError::Rpc(RpcError::RateLimited)) => {
+                if attempt == cfg.max_retries {
+                    return Err(last_err.unwrap_or(ExtractError::Rpc(RpcError::RateLimited)));
+                }
+                sleep_backoff(cfg.backoff_base_ms, attempt).await;
+            }
+            Err(err) => {
+                if attempt == cfg.max_retries {
+                    return Err(err);
+                }
+                last_err = Some(err);
+                sleep_backoff(cfg.backoff_base_ms, attempt).await;
+            }
+        }
+    }
+    unreachable!("retry loop always returns")
+}
+
+async fn process_block_txs_only(
+    client: &RpcClient,
+    output_dir: &Path,
+    block: u64,
+) -> Result<ProcessStatus, ExtractError> {
+    if block_bin_path(output_dir, Kind::Txs, block).exists() {
+        return Ok(ProcessStatus::Skipped);
+    }
+    let fetched = client.get_block(block).await?;
+    if fetched.block.block_number != block {
+        return Err(ExtractError::Validation(format!(
+            "block number mismatch for {block}: txs={}",
+            fetched.block.block_number,
+        )));
+    }
+    write_block_bin(output_dir, &fetched.block)?;
+    Ok(ProcessStatus::Wrote)
+}
+
 async fn sleep_backoff(base_ms: u64, attempt: u32) {
     let factor = 1u64 << attempt.min(16);
     tokio::time::sleep(std::time::Duration::from_millis(
@@ -307,9 +370,10 @@ async fn process_block(
     client: &RpcClient,
     output_dir: &Path,
     block: u64,
+    cfg: &OrchestratorConfig,
     backfill: Option<&BytecodeBackfill>,
 ) -> Result<ProcessStatus, ExtractError> {
-    if block_files_exist(output_dir, block) {
+    if block_files_exist_with(output_dir, block, cfg.skip_raw_txs) {
         return Ok(ProcessStatus::Skipped);
     }
 
@@ -350,7 +414,6 @@ async fn process_block(
         }
     }
     let snapshot = frames_to_snapshot(block, traces, backfill)?;
-    let raw_txs = client.get_raw_txs(block, &fetched.raw_tx_hashes).await?;
 
     write_block_bin(output_dir, &fetched.block)?;
     write_header_bin(output_dir, &fetched.header)?;
@@ -358,19 +421,29 @@ async fn process_block(
     if let Some(authorizations) = fetched.authorizations.as_ref() {
         write_authorizations_bin(output_dir, authorizations)?;
     }
-    write_raw_txs_bin(output_dir, &raw_txs)?;
+    if !cfg.skip_raw_txs {
+        let raw_txs = client.get_raw_txs(block, &fetched.raw_tx_hashes).await?;
+        write_raw_txs_bin(output_dir, &raw_txs)?;
+    }
     Ok(ProcessStatus::Wrote)
 }
 
-fn create_output_dirs(output_dir: &Path) -> std::io::Result<()> {
-    for dir in [
-        "states",
-        "txs",
-        "headers",
-        "raw_txs",
-        "authorizations",
-        "blocks_json",
-    ] {
+fn create_output_dirs(output_dir: &Path, codes_only: bool, txs_only: bool) -> std::io::Result<()> {
+    let dirs: &[&str] = if codes_only {
+        &["states"]
+    } else if txs_only {
+        &["txs"]
+    } else {
+        &[
+            "states",
+            "txs",
+            "headers",
+            "raw_txs",
+            "authorizations",
+            "blocks_json",
+        ]
+    };
+    for dir in dirs {
         std::fs::create_dir_all(output_dir.join(dir))?;
     }
     Ok(())
@@ -405,11 +478,18 @@ fn block_json_path(output_dir: &Path, block: u64) -> PathBuf {
     output_dir.join("blocks_json").join(format!("{block}.json"))
 }
 
+#[cfg(test)]
 fn block_files_exist(output_dir: &Path, block: u64) -> bool {
-    if ![Kind::States, Kind::Txs, Kind::Headers, Kind::RawTxs]
-        .iter()
-        .all(|kind| block_bin_path(output_dir, *kind, block).exists())
-    {
+    block_files_exist_with(output_dir, block, false)
+}
+
+fn block_files_exist_with(output_dir: &Path, block: u64, skip_raw_txs: bool) -> bool {
+    for kind in [Kind::States, Kind::Txs, Kind::Headers] {
+        if !block_bin_path(output_dir, kind, block).exists() {
+            return false;
+        }
+    }
+    if !skip_raw_txs && !block_bin_path(output_dir, Kind::RawTxs, block).exists() {
         return false;
     }
     if !block_json_path(output_dir, block).exists() {
@@ -434,13 +514,17 @@ fn highest_contiguous_done_with(
     start: u64,
     end: u64,
     codes_only: bool,
+    txs_only: bool,
+    skip_raw_txs: bool,
 ) -> Option<u64> {
     let mut last = None;
     for block in start..=end {
         let done = if codes_only {
             block_bin_path(output_dir, Kind::States, block).exists()
+        } else if txs_only {
+            block_bin_path(output_dir, Kind::Txs, block).exists()
         } else {
-            block_files_exist(output_dir, block)
+            block_files_exist_with(output_dir, block, skip_raw_txs)
         };
         if done {
             last = Some(block);
@@ -589,6 +673,72 @@ mod tests {
 
         atomic_write_bytes(&block_json_path(dir.path(), 1), b"{}", "json.tmp").unwrap();
         assert!(block_files_exist(dir.path(), 1));
+    }
+
+    #[test]
+    fn block_files_exist_can_skip_raw_txs() {
+        let dir = tempdir().unwrap();
+        write_cache_snapshot(
+            dir.path(),
+            &CacheSnapshotRaw {
+                block_number: 1,
+                has_state_clear: true,
+                accounts: Default::default(),
+                codes: Default::default(),
+            },
+        )
+        .unwrap();
+        write_block_bin(
+            dir.path(),
+            &BlockBin {
+                block_number: 1,
+                txs: Vec::new(),
+            },
+        )
+        .unwrap();
+        write_header_bin(
+            dir.path(),
+            &BlockHeaderBin {
+                block_number: 1,
+                beneficiary: [0; 20],
+                base_fee_per_gas: 0,
+                timestamp: 0,
+                gas_limit: 0,
+                prevrandao: [0; 32],
+            },
+        )
+        .unwrap();
+        atomic_write_bytes(&block_json_path(dir.path(), 1), b"{}", "json.tmp").unwrap();
+
+        assert!(!block_files_exist(dir.path(), 1));
+        assert!(block_files_exist_with(dir.path(), 1, true));
+    }
+
+
+    #[test]
+    fn highest_contiguous_done_txs_only_requires_only_tx_bins() {
+        let dir = tempdir().unwrap();
+        write_block_bin(
+            dir.path(),
+            &BlockBin {
+                block_number: 1,
+                txs: Vec::new(),
+            },
+        )
+        .unwrap();
+        write_block_bin(
+            dir.path(),
+            &BlockBin {
+                block_number: 2,
+                txs: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            highest_contiguous_done_with(dir.path(), 1, 3, false, true, false),
+            Some(2)
+        );
     }
 
     #[test]

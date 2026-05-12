@@ -4,6 +4,7 @@ use thiserror::Error;
 
 use crate::rpc::{hex_to_fixed_array, RpcError};
 
+pub mod arbitrum;
 pub mod base;
 pub mod bsc;
 pub mod ethereum;
@@ -56,6 +57,8 @@ pub trait Chain: Send + Sync {
 pub enum ChainKind {
     Ethereum,
     Base,
+    #[value(alias = "arb")]
+    Arbitrum,
     Bsc,
 }
 
@@ -64,6 +67,7 @@ impl ChainKind {
         match self {
             ChainKind::Ethereum => Arc::new(ethereum::Ethereum),
             ChainKind::Base => Arc::new(base::Base),
+            ChainKind::Arbitrum => Arc::new(arbitrum::Arbitrum),
             ChainKind::Bsc => Arc::new(bsc::Bsc),
         }
     }

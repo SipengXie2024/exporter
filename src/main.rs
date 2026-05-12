@@ -19,10 +19,10 @@ struct Cli {
     #[arg(long, value_enum)]
     chain: ChainKind,
 
-    #[arg(long)]
+    #[arg(long, alias = "start-block")]
     start: u64,
 
-    #[arg(long, conflicts_with = "end")]
+    #[arg(long, alias = "block-count", conflicts_with = "end")]
     count: Option<u64>,
 
     #[arg(long, conflicts_with = "count")]
@@ -57,8 +57,19 @@ struct Cli {
     /// write a minimal `states/{N}.bin` containing the block's bytecode set with
     /// empty accounts/storage. Useful for cheaply extending an existing corpus's
     /// bytecode coverage when the per-block prestate is not needed.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, conflicts_with = "txs_only")]
     codes_only: bool,
+
+    /// Transaction-only mode: only call eth_getBlockByNumber and write
+    /// `txs/{N}.bin`. Does not trace blocks or write states/headers/raw_txs.
+    #[arg(long, default_value_t = false)]
+    txs_only: bool,
+
+    /// Full prestate mode, but skip eth_getRawTransactionByHash and raw_txs output.
+    /// This preserves account/code_hash mappings for analysis when historical raw
+    /// transaction endpoints are incomplete.
+    #[arg(long, default_value_t = false)]
+    skip_raw_txs: bool,
 
     #[arg(long, default_value = "info")]
     log_level: String,
@@ -94,6 +105,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(Arc::new);
 
     let codes_only = cli.codes_only;
+    let txs_only = cli.txs_only;
     let cfg = OrchestratorConfig {
         start_block: cli.start,
         end_block: end,
@@ -102,6 +114,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         backoff_base_ms: cli.backoff_base_ms,
         consecutive_failure_abort: cli.consecutive_failure_abort,
         codes_only,
+        txs_only,
+        skip_raw_txs: cli.skip_raw_txs,
     };
 
     let report = run_orchestrator(client.clone(), &cli.output_dir, cfg, backfill).await?;
@@ -113,7 +127,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    let block_hash_count = if codes_only {
+    let block_hash_count = if codes_only || txs_only {
         0
     } else {
         write_block_hashes_bin(&client, &cli.output_dir, cli.start, end).await?
@@ -144,5 +158,28 @@ fn resolve_end(start: u64, count: Option<u64>, end: Option<u64>) -> Result<u64, 
         (None, Some(_)) => Err("--end must be >= --start".into()),
         (None, None) => Err("provide exactly one of --count or --end".into()),
         (Some(_), Some(_)) => Err("provide exactly one of --count or --end".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_txs_only_flag() {
+        let cli = Cli::try_parse_from([
+            "exporter",
+            "--chain",
+            "base",
+            "--start",
+            "38004930",
+            "--count",
+            "1",
+            "--output-dir",
+            "/tmp/exporter-smoke-base",
+            "--txs-only",
+        ]);
+
+        assert!(cli.is_ok(), "--txs-only should parse successfully");
     }
 }

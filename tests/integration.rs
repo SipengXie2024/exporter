@@ -46,6 +46,9 @@ async fn run_smoke_with_client(client: Arc<RpcClient>, start: u64, count: u64) {
         max_retries: 5,
         backoff_base_ms: 250,
         consecutive_failure_abort: 2,
+        codes_only: false,
+        txs_only: false,
+        skip_raw_txs: false,
     };
     let report = run_orchestrator(client.clone(), dir.path(), cfg, None)
         .await

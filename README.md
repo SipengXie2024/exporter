@@ -64,14 +64,24 @@ fewer auxiliary RPC calls. Trade-off: the prestate accounts and storage produced
 the trace are **discarded**, so re-acquiring them later requires re-paying the same
 CU.
 
+## Txs-only mode (`--txs-only`)
+
+Skips `debug_traceBlockByNumber`, headers, raw tx fetch, blocks_json, authorizations
+and block_hashes. Only calls `eth_getBlockByNumber` and writes `txs/{N}.bin` as
+`BlockBin` bincode v1.
+
+Useful when `states/{N}.bin` already exist and only the transaction view needs to be
+restored for consumers like revmc `BinLoader`.
+
 ## TODO
 
 - Backfill full `states/`, `txs/`, `headers/`, `raw_txs/`, `blocks_json/`,
-  `authorizations/`, `block_hashes.bin` for the codes-only ranges currently in
-  `/home/ubuntu/sipeng/bench_data_eth_codes_v1/` (ETH `23001000..=23009999`) and
-  `/home/ubuntu/sipeng/bench_data_bsc_codes_v1/` (BSC `~96060062..=~96069061`).
-  Re-run the exporter on the same ranges WITHOUT `--codes-only`. CU cost is the
-  same as the original codes-only run because the prestate trace is the dominant
+  `authorizations/`, `block_hashes.bin` for the codes-only 9K segments now
+  merged into `/home/ubuntu/sipeng/bench_data_eth/` (ETH `23001000..=23009999`)
+  and `/home/ubuntu/sipeng/bench_data_bsc/` (BSC `~96060062..=~96069061`,
+  re-linked to the contiguous view `95898884..=95907883`). Re-run the
+  exporter on the same ranges WITHOUT `--codes-only`. CU cost is the same as
+  the original codes-only run because the prestate trace is the dominant
   expense; the only added cost is one cheap `eth_getBlockByNumber` per block.
 
 ## Verification
@@ -82,4 +92,4 @@ cargo test --test schema_roundtrip
 cargo test --test integration -- --ignored
 ```
 
-The schema roundtrip test intentionally reads `/home/ubuntu/sipeng/bench_data/states/38004930.bin`; it should not be skipped when that fixture is missing.
+The schema roundtrip test intentionally reads `/home/ubuntu/sipeng/bench_data_base/states/38004930.bin`; it should not be skipped when that fixture is missing.
