@@ -53,7 +53,7 @@ pub trait Chain: Send + Sync {
     }
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ChainKind {
     Ethereum,
     Base,

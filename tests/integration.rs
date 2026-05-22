@@ -4,6 +4,7 @@ use exporter::block_hashes::write_block_hashes_bin;
 use exporter::chains::ChainKind;
 use exporter::orchestrator::{run_orchestrator, OrchestratorConfig};
 use exporter::rpc::{parse_u64_hex, RpcClient};
+use exporter::schema::StateFormat;
 
 #[tokio::test]
 #[ignore]
@@ -49,6 +50,7 @@ async fn run_smoke_with_client(client: Arc<RpcClient>, start: u64, count: u64) {
         codes_only: false,
         txs_only: false,
         skip_raw_txs: false,
+        state_format: StateFormat::AuthdbEvmBench,
     };
     let report = run_orchestrator(client.clone(), dir.path(), cfg, None)
         .await

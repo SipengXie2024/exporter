@@ -11,7 +11,8 @@ use tracing::{info, warn};
 use crate::backfill::BytecodeBackfill;
 use crate::rpc::{RpcClient, RpcError};
 use crate::schema::{
-    BlockAuthorizationsBin, BlockBin, BlockHeaderBin, CacheSnapshotRaw, RawTxsBin,
+    AuthdbCacheSnapshotOnDisk, BlockAuthorizationsBin, BlockBin, BlockHeaderBin, CacheSnapshotRaw,
+    RawTxsBin, StateFormat,
 };
 use crate::tracer::{frames_to_codes_only, frames_to_snapshot, TraceError};
 
@@ -36,6 +37,10 @@ pub struct OrchestratorConfig {
     /// In full prestate mode, skip raw transaction fetch/output. The state cache,
     /// tx summary, header, authorizations and block JSON are still written.
     pub skip_raw_txs: bool,
+    /// On-disk format for `states/{N}.bin`. The default preserves the native
+    /// revm-octopus schema; `AuthdbEvmBench` writes the legacy vec/raw-bytecode
+    /// schema consumed by authenticated-storage-benchmarks/authdb-evm-bench.
+    pub state_format: StateFormat,
 }
 
 #[derive(Debug)]
@@ -52,6 +57,11 @@ pub enum OrchestratorError {
     ManifestMismatch {
         existing: (u64, u64, u64),
         requested: (u64, u64, u64),
+    },
+    #[error("state format mismatch: existing={existing:?}, requested={requested:?}")]
+    StateFormatMismatch {
+        existing: StateFormat,
+        requested: StateFormat,
     },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
@@ -72,6 +82,8 @@ pub enum ExtractError {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Manifest {
     pub schema_version: u32,
+    #[serde(default = "StateFormat::default_manifest_value")]
+    pub state_format: StateFormat,
     pub chain_id: u64,
     pub start_block: u64,
     pub end_block: u64,
@@ -81,9 +93,16 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    fn new(chain_id: u64, start_block: u64, end_block: u64, git_commit: String) -> Self {
+    fn new(
+        chain_id: u64,
+        start_block: u64,
+        end_block: u64,
+        state_format: StateFormat,
+        git_commit: String,
+    ) -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
+            state_format,
             chain_id,
             start_block,
             end_block,
@@ -130,12 +149,19 @@ pub async fn run_orchestrator(
                 requested,
             });
         }
+        if manifest.state_format != cfg.state_format {
+            return Err(OrchestratorError::StateFormatMismatch {
+                existing: manifest.state_format,
+                requested: cfg.state_format,
+            });
+        }
         manifest
     } else {
         Manifest::new(
             client.chain().chain_id(),
             cfg.start_block,
             cfg.end_block,
+            cfg.state_format,
             git_commit_hash().unwrap_or_else(|| "unknown".into()),
         )
     };
@@ -417,7 +443,7 @@ async fn process_block(
 
     write_block_bin(output_dir, &fetched.block)?;
     write_header_bin(output_dir, &fetched.header)?;
-    write_cache_snapshot(output_dir, &snapshot)?;
+    write_cache_snapshot_with_format(output_dir, &snapshot, cfg.state_format)?;
     if let Some(authorizations) = fetched.authorizations.as_ref() {
         write_authorizations_bin(output_dir, authorizations)?;
     }
@@ -536,10 +562,22 @@ fn highest_contiguous_done_with(
 }
 
 fn write_cache_snapshot(output_dir: &Path, snapshot: &CacheSnapshotRaw) -> std::io::Result<()> {
-    atomic_write_bincode(
-        &block_bin_path(output_dir, Kind::States, snapshot.block_number),
-        snapshot,
-    )
+    write_cache_snapshot_with_format(output_dir, snapshot, StateFormat::AuthdbEvmBench)
+}
+
+fn write_cache_snapshot_with_format(
+    output_dir: &Path,
+    snapshot: &CacheSnapshotRaw,
+    state_format: StateFormat,
+) -> std::io::Result<()> {
+    let path = block_bin_path(output_dir, Kind::States, snapshot.block_number);
+    match state_format {
+        StateFormat::RevmOctopusV86 => atomic_write_bincode(&path, snapshot),
+        StateFormat::AuthdbEvmBench => {
+            let converted = AuthdbCacheSnapshotOnDisk::from_raw(snapshot);
+            atomic_write_bincode(&path, &converted)
+        }
+    }
 }
 
 fn write_block_bin(output_dir: &Path, block: &BlockBin) -> std::io::Result<()> {
@@ -607,7 +645,7 @@ fn unix_timestamp_string() -> String {
 
 fn git_commit_hash() -> Option<String> {
     let out = std::process::Command::new("git")
-        .args(["-C", "/home/ubuntu/sipeng", "rev-parse", "HEAD"])
+        .args(["-C", env!("CARGO_MANIFEST_DIR"), "rev-parse", "HEAD"])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -713,7 +751,6 @@ mod tests {
         assert!(!block_files_exist(dir.path(), 1));
         assert!(block_files_exist_with(dir.path(), 1, true));
     }
-
 
     #[test]
     fn highest_contiguous_done_txs_only_requires_only_tx_bins() {

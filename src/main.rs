@@ -4,16 +4,18 @@ use std::sync::Arc;
 use clap::Parser;
 use exporter::backfill::load_bytecode_backfill;
 use exporter::block_hashes::write_block_hashes_bin;
+use exporter::block_meta_aux::write_block_meta_aux_bin;
 use exporter::chains::ChainKind;
 use exporter::orchestrator::{run_orchestrator, OrchestratorConfig};
 use exporter::rpc::RpcClient;
+use exporter::schema::StateFormat;
 use tracing_subscriber::{fmt, EnvFilter};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "exporter",
     version,
-    about = "Export prestate and block data for mvcache-validate"
+    about = "Export Ethereum prestate and block data for authdb-evm-bench"
 )]
 struct Cli {
     #[arg(long, value_enum)]
@@ -52,23 +54,21 @@ struct Cli {
     #[arg(long)]
     bytecode_backfill: Option<PathBuf>,
 
-    /// Bytecode-only mode: skip eth_getBlockByNumber, raw_tx fetch, blocks_json,
-    /// authorizations and block_hashes. Only call debug_traceBlockByNumber and
-    /// write a minimal `states/{N}.bin` containing the block's bytecode set with
-    /// empty accounts/storage. Useful for cheaply extending an existing corpus's
-    /// bytecode coverage when the per-block prestate is not needed.
-    #[arg(long, default_value_t = false, conflicts_with = "txs_only")]
+    /// Unsupported legacy mode; rejected by this authdb-evm-bench branch.
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "txs_only",
+        hide = true
+    )]
     codes_only: bool,
 
-    /// Transaction-only mode: only call eth_getBlockByNumber and write
-    /// `txs/{N}.bin`. Does not trace blocks or write states/headers/raw_txs.
-    #[arg(long, default_value_t = false)]
+    /// Unsupported legacy mode; rejected by this authdb-evm-bench branch.
+    #[arg(long, default_value_t = false, hide = true)]
     txs_only: bool,
 
-    /// Full prestate mode, but skip eth_getRawTransactionByHash and raw_txs output.
-    /// This preserves account/code_hash mappings for analysis when historical raw
-    /// transaction endpoints are incomplete.
-    #[arg(long, default_value_t = false)]
+    /// Unsupported legacy mode; rejected by this authdb-evm-bench branch.
+    #[arg(long, default_value_t = false, hide = true)]
     skip_raw_txs: bool,
 
     #[arg(long, default_value = "info")]
@@ -83,6 +83,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     fmt().with_env_filter(filter).init();
 
     let end = resolve_end(cli.start, cli.count, cli.end)?;
+    if cli.chain != ChainKind::Ethereum {
+        return Err("authdb-evm-bench export supports --chain ethereum only".into());
+    }
     let chain = cli.chain.build();
     let rpc_url = match cli.rpc_url {
         Some(url) => url,
@@ -106,6 +109,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let codes_only = cli.codes_only;
     let txs_only = cli.txs_only;
+    if codes_only || txs_only || cli.skip_raw_txs {
+        return Err("authdb-evm-bench export requires full export with raw_txs enabled".into());
+    }
+    let state_format = StateFormat::AuthdbEvmBench;
     let cfg = OrchestratorConfig {
         start_block: cli.start,
         end_block: end,
@@ -116,6 +123,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         codes_only,
         txs_only,
         skip_raw_txs: cli.skip_raw_txs,
+        state_format,
     };
 
     let report = run_orchestrator(client.clone(), &cli.output_dir, cfg, backfill).await?;
@@ -127,14 +135,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    let block_hash_count = if codes_only || txs_only {
-        0
+    let (block_hash_count, block_meta_aux_count) = if codes_only || txs_only {
+        (0, 0)
     } else {
-        write_block_hashes_bin(&client, &cli.output_dir, cli.start, end).await?
+        let block_hash_count =
+            write_block_hashes_bin(&client, &cli.output_dir, cli.start, end).await?;
+        let block_meta_aux_count =
+            write_block_meta_aux_bin(&client, &cli.output_dir, cli.start, end).await?;
+        (block_hash_count, block_meta_aux_count)
     };
     println!(
-        "completed={} permanent_failures={} block_hashes={}",
-        report.completed, report.permanent_failures, block_hash_count
+        "completed={} permanent_failures={} block_hashes={} block_meta_aux={}",
+        report.completed, report.permanent_failures, block_hash_count, block_meta_aux_count
     );
 
     let errors_log = cli.output_dir.join("errors.log");
@@ -166,20 +178,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_txs_only_flag() {
+    fn parses_ethereum_full_export_args() {
         let cli = Cli::try_parse_from([
             "exporter",
             "--chain",
-            "base",
+            "ethereum",
             "--start",
-            "38004930",
+            "13000000",
             "--count",
             "1",
             "--output-dir",
-            "/tmp/exporter-smoke-base",
-            "--txs-only",
-        ]);
+            "/tmp/exporter-authdb-smoke",
+        ])
+        .unwrap();
 
-        assert!(cli.is_ok(), "--txs-only should parse successfully");
+        assert_eq!(cli.chain, ChainKind::Ethereum);
+        assert!(!cli.codes_only);
+        assert!(!cli.txs_only);
+        assert!(!cli.skip_raw_txs);
     }
 }
